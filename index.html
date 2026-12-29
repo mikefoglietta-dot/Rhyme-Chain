@@ -423,10 +423,15 @@
     // =========================================================================
     const TURN_LIMIT_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
     const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-    const firebaseConfig = typeof __firebase_config !== 'undefined'
-      ? JSON.parse(__firebase_config)
-      : {};
-
+   const firebaseConfig = {
+  apiKey: "AIzaSyDZlaF_wKZJSKQdnMk8q-QVjuU3JjZocm4",
+  authDomain: "rhyme-chain-game.firebaseapp.com",
+  projectId: "rhyme-chain-game",
+  storageBucket: "rhyme-chain-game.firebasestorage.app",
+  messagingSenderId: "221604119333",
+  appId: "1:221604119333:web:3677c268c355fd052050cc",
+  measurementId: "G-JD9E60DJ8Y"
+};
     // Initialize Firebase
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
