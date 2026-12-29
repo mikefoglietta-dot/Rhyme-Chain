@@ -423,15 +423,9 @@
     // =========================================================================
     const TURN_LIMIT_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
     const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-    const firebaseConfig = {
-  apiKey: "AIzaSyDZlaF_wKZJSKQdnMk8q-QVjuU3JjZocm4",
-  authDomain: "rhyme-chain-game.firebaseapp.com",
-  projectId: "rhyme-chain-game",
-  storageBucket: "rhyme-chain-game.firebasestorage.app",
-  messagingSenderId: "221604119333",
-  appId: "1:221604119333:web:3677c268c355fd052050cc",
-  measurementId: "G-JD9E60DJ8Y"
-};
+    const firebaseConfig = typeof __firebase_config !== 'undefined'
+      ? JSON.parse(__firebase_config)
+      : {};
 
     // Initialize Firebase
     const app = initializeApp(firebaseConfig);
@@ -631,6 +625,48 @@
       return false;
     }
 
+    /**
+     * External API check using Datamuse (free, no API key required).
+     * Verifies:
+     *  1) Candidate is a real English word.
+     *  2) Candidate rhymes with the start word (or falls back to local heuristic if API fails).
+     */
+    async function validateWordExternally(startWord, candidateWord) {
+      const a = sanitizeWord(startWord);
+      const b = sanitizeWord(candidateWord);
+      try {
+        // Check in parallel: exact word existence + rhymes with start word
+        const [wordRes, rhymeRes] = await Promise.all([
+          fetch(`https://api.datamuse.com/words?sp=${encodeURIComponent(b)}&max=1`),
+          fetch(`https://api.datamuse.com/words?rel_rhy=${encodeURIComponent(a)}&max=500`)
+        ]);
+
+        if (!wordRes.ok || !rhymeRes.ok) {
+          throw new Error('Dictionary API unavailable');
+        }
+
+        const wordData = await wordRes.json();
+        const rhymeData = await rhymeRes.json();
+
+        const isRealWord = wordData.some((item) => item.word.toLowerCase() === b);
+        const isApiRhyme = rhymeData.some((item) => item.word.toLowerCase() === b);
+        const isLikelyRhyme = isApiRhyme || checkLikelyRhyme(a, b);
+
+        return {
+          isRealWord,
+          isRhyme: isLikelyRhyme,
+          apiUsed: true
+        };
+      } catch (err) {
+        console.warn('External dictionary/rhyme check failed, using fallback:', err);
+        return {
+          isRealWord: true, // Don't block players if offline/API down
+          isRhyme: checkLikelyRhyme(a, b),
+          apiUsed: false
+        };
+      }
+    }
+
     function updateUrlWithGameId(gameId) {
       // Skip History API updates inside blob: preview URLs where replaceState throws SecurityError
       if (window.location.protocol === 'blob:' || window.location.href.startsWith('blob:')) {
@@ -699,7 +735,8 @@
           [currentUser.uid]: {
             uid: currentUser.uid,
             username: currentUsername,
-            status: 'active', // 'active' | 'gave_up' | 'timed_out'
+            status: 'active', // 'active' | 'gave_up' | 'timed_out' | 'struck_out'
+            strikes: 0,
             wordsPlayed: 0,
             cumulativeTimeMs: 0,
             joinedAt: now,
@@ -751,6 +788,7 @@
               uid: currentUser.uid,
               username: currentUsername,
               status: 'active',
+              strikes: 0,
               wordsPlayed: 0,
               cumulativeTimeMs: 0,
               joinedAt: Date.now(),
@@ -872,21 +910,37 @@
         return;
       }
 
-      // Case-insensitive duplicate check
+      // Case-insensitive duplicate check (ignore already-rejected words? Keep all so players can't retry rejected ones)
       const existingWords = (activeGameData.words || []).map((w) => w.word.toLowerCase());
       if (existingWords.includes(word.toLowerCase())) {
         showToast(`"${word}" has already been used!`, 'error');
         return;
       }
 
-      // Soft rhyme check helper
-      if (!bypassRhymeCheck && !checkLikelyRhyme(activeGameData.startWord, word)) {
-        pendingForceWord = word;
-        const warningBox = document.getElementById('rhyme-warning');
-        const warningText = document.getElementById('rhyme-warning-text');
-        warningText.textContent = `"${word}" may not rhyme with "${activeGameData.startWord}". Submit anyway?`;
-        warningBox.classList.remove('hidden');
-        return;
+      const submitBtn = document.getElementById('submit-word-btn');
+      const originalBtnText = submitBtn.textContent;
+
+      // External dictionary & rhyme validation
+      if (!bypassRhymeCheck) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Checking...';
+        const validation = await validateWordExternally(activeGameData.startWord, word);
+        submitBtn.disabled = false;
+        submitBtn.textContent = originalBtnText;
+
+        if (!validation.isRealWord) {
+          showToast(`"${word}" was not found in the dictionary!`, 'error');
+          return;
+        }
+
+        if (!validation.isRhyme) {
+          pendingForceWord = word;
+          const warningBox = document.getElementById('rhyme-warning');
+          const warningText = document.getElementById('rhyme-warning-text');
+          warningText.textContent = `"${word}" doesn't appear to rhyme with "${activeGameData.startWord}" (per Datamuse dictionary). Submit anyway?`;
+          warningBox.classList.remove('hidden');
+          return;
+        }
       }
 
       // Hide warning & reset input
@@ -912,6 +966,7 @@
           uid: currentUser.uid,
           username: player.username,
           isStartWord: false,
+          rejected: false,
           timestamp: now,
           timeTakenMs,
         }
@@ -977,11 +1032,92 @@
         await updateDoc(getGameDocRef(activeGameId), updates);
         if (reason === 'timed_out') {
           showToast(`${targetPlayer.username} timed out (24h elapsed)!`, 'warning');
+        } else if (reason === 'struck_out') {
+          showToast(`${targetPlayer.username} struck out (3 strikes)!`, 'error');
         } else {
           showToast(`${targetPlayer.username} gave up.`, 'info');
         }
       } catch (err) {
         console.error('Elimination update error:', err);
+      }
+    }
+
+    /**
+     * Allows the room host to reject a submitted word.
+     * Adds 1 strike to the player who submitted it; 3 strikes eliminates them.
+     */
+    async function rejectWord(wordIndex) {
+      if (!activeGameData || !currentUser) return;
+      if (activeGameData.hostId !== currentUser.uid) {
+        showToast('Only the host can reject words.', 'warning');
+        return;
+      }
+
+      const words = [...(activeGameData.words || [])];
+      const entry = words[wordIndex];
+      if (!entry || entry.isStartWord || entry.rejected) return;
+
+      const confirmed = await showConfirm(
+        `Reject "${entry.word}"?`,
+        `This will give ${entry.username} a strike. Three strikes and they are eliminated from the game.`
+      );
+      if (!confirmed) return;
+
+      // Mark word as rejected
+      words[wordIndex] = {
+        ...entry,
+        rejected: true,
+        rejectedAt: Date.now(),
+      };
+
+      const targetUid = entry.uid;
+      const targetPlayer = activeGameData.players[targetUid];
+      const newStrikes = (targetPlayer?.strikes || 0) + 1;
+      const isStruckOut = newStrikes >= 3;
+
+      const updatedPlayers = {
+        ...activeGameData.players,
+        [targetUid]: {
+          ...targetPlayer,
+          strikes: newStrikes,
+          wordsPlayed: Math.max(0, (targetPlayer?.wordsPlayed || 0) - 1),
+          status: isStruckOut ? 'struck_out' : targetPlayer.status,
+        }
+      };
+
+      const updates = {
+        words,
+        players: updatedPlayers,
+      };
+
+      // If player struck out while active, check win condition or advance turn
+      if (isStruckOut && activeGameData.status === 'active') {
+        const remainingActive = (activeGameData.playerOrder || []).filter(
+          (uid) => updatedPlayers[uid]?.status === 'active'
+        );
+        if (remainingActive.length <= 1) {
+          updates.status = 'ended';
+          updates.winnerUid = remainingActive[0] || null;
+          updates.currentTurnUid = null;
+        } else if (activeGameData.currentTurnUid === targetUid) {
+          updates.currentTurnUid = getNextActivePlayerUid(
+            { ...activeGameData, players: updatedPlayers },
+            targetUid
+          );
+          updates.lastMoveAt = Date.now();
+        }
+      }
+
+      try {
+        await updateDoc(getGameDocRef(activeGameId), updates);
+        if (isStruckOut) {
+          showToast(`Rejected "${entry.word}". ${entry.username} got strike 3/3 and is OUT!`, 'error');
+        } else {
+          showToast(`Rejected "${entry.word}". ${entry.username} now has strike ${newStrikes}/3.`, 'warning');
+        }
+      } catch (err) {
+        console.error('Reject word error:', err);
+        showToast('Could not reject word. Try again.', 'error');
       }
     }
 
@@ -1018,9 +1154,10 @@
       document.getElementById('game-start-word').textContent = data.startWord;
       document.getElementById('prompt-start-word').textContent = data.startWord;
       document.getElementById('game-room-id').textContent = data.id;
-      const wordsCount = (data.words || []).length;
-      document.getElementById('game-total-words').textContent = String(wordsCount);
-      document.getElementById('history-count-pill').textContent = `${wordsCount} ${wordsCount === 1 ? 'word' : 'words'}`;
+      const allWords = data.words || [];
+      const validWordsCount = allWords.filter((w) => !w.rejected).length;
+      document.getElementById('game-total-words').textContent = String(validWordsCount);
+      document.getElementById('history-count-pill').textContent = `${validWordsCount} ${validWordsCount === 1 ? 'word' : 'words'}`;
 
       const isPlayerInGame = Boolean(currentUser && data.players && data.players[currentUser.uid]);
       const myPlayer = isPlayerInGame ? data.players[currentUser.uid] : null;
@@ -1122,7 +1259,7 @@
               ${winner ? `🏆 ${winner.username} Wins!` : 'Game Ended'}
             </h3>
             <p class="text-sm text-slate-500 mt-1">
-              Total series length: <span class="font-bold text-slate-800">${wordsCount} words</span>
+              Total series length: <span class="font-bold text-slate-800">${validWordsCount} words</span>
             </p>
           </div>
         `;
@@ -1131,35 +1268,59 @@
       // Render Chronological Word Chain
       const chainList = document.getElementById('word-chain-list');
       chainList.innerHTML = '';
-      (data.words || []).slice().reverse().forEach((entry, revIdx) => {
+      const wordsCount = allWords.length;
+      allWords.slice().reverse().forEach((entry, revIdx) => {
+        const originalIndex = wordsCount - 1 - revIdx;
         const wordNumber = wordsCount - revIdx;
+        const isRejected = Boolean(entry.rejected);
+        const canHostReject = isHost && !entry.isStartWord && !isRejected && data.status !== 'ended';
+
         const item = document.createElement('div');
         item.className = `flex items-center justify-between gap-3 p-3.5 rounded-xl border ${
-          entry.isStartWord
-            ? 'bg-indigo-50/70 border-indigo-200'
-            : 'bg-slate-50 border-slate-200'
+          isRejected
+            ? 'bg-rose-50/70 border-rose-200'
+            : entry.isStartWord
+              ? 'bg-indigo-50/70 border-indigo-200'
+              : 'bg-slate-50 border-slate-200'
         }`;
         item.innerHTML = `
           <div class="flex items-center gap-3 min-w-0">
             <span class="w-7 h-7 rounded-lg text-xs font-extrabold flex items-center justify-center shrink-0 ${
-              entry.isStartWord ? 'bg-indigo-600 text-white' : 'bg-white border border-slate-200 text-slate-600'
+              isRejected
+                ? 'bg-rose-200 text-rose-800'
+                : entry.isStartWord
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-white border border-slate-200 text-slate-600'
             }">${wordNumber}</span>
             <div class="min-w-0">
-              <p class="font-extrabold text-slate-900 lowercase truncate">${entry.word}</p>
+              <p class="font-extrabold lowercase truncate ${isRejected ? 'line-through text-rose-700' : 'text-slate-900'}">${entry.word}</p>
               <p class="text-xs text-slate-500 truncate">
                 by <span class="font-semibold text-slate-700">${entry.username}</span>
                 ${entry.isStartWord ? ' · Start Word' : ''}
+                ${isRejected ? ' · <span class="font-bold text-rose-600">Rejected (Strike)</span>' : ''}
               </p>
             </div>
           </div>
-          <div class="text-right shrink-0">
+          <div class="flex items-center gap-2 shrink-0">
             ${entry.isStartWord
               ? '<span class="text-[11px] font-bold text-indigo-600 uppercase">Seed</span>'
               : `<span class="text-xs font-mono font-semibold text-slate-600 bg-white border border-slate-200 px-2 py-1 rounded-lg">${formatDuration(entry.timeTakenMs)}</span>`
             }
+            ${canHostReject
+              ? `<button data-reject-index="${originalIndex}" class="px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition">Reject</button>`
+              : ''
+            }
           </div>
         `;
         chainList.appendChild(item);
+      });
+
+      // Bind host reject buttons
+      chainList.querySelectorAll('[data-reject-index]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = Number(btn.getAttribute('data-reject-index'));
+          rejectWord(idx);
+        });
       });
 
       // Render Players & Leaderboard
@@ -1195,10 +1356,18 @@
         } else if (p.status === 'gave_up') {
           badgeClass = 'bg-rose-50 text-rose-700';
           badgeLabel = 'Gave Up';
+        } else if (p.status === 'struck_out') {
+          badgeClass = 'bg-rose-100 text-rose-800';
+          badgeLabel = 'Struck Out';
         } else if (p.status === 'timed_out') {
           badgeClass = 'bg-slate-200 text-slate-600';
           badgeLabel = 'Timed Out';
         }
+
+        const strikesCount = p.strikes || 0;
+        const strikeDots = Array.from({ length: 3 }, (_, i) =>
+          `<span class="inline-block w-2 h-2 rounded-full ${i < strikesCount ? 'bg-rose-500' : 'bg-slate-200'}"></span>`
+        ).join('');
 
         const card = document.createElement('div');
         card.className = `p-3.5 rounded-xl border transition ${
@@ -1215,6 +1384,7 @@
           </div>
           <div class="flex items-center justify-between text-xs text-slate-500">
             <span>Words: <strong class="text-slate-800">${p.wordsPlayed || 0}</strong></span>
+            <span class="flex items-center gap-1" title="Strikes (${strikesCount}/3)">Strikes: ${strikeDots}</span>
             <span>Time: <strong class="font-mono text-slate-800">${formatDuration(p.cumulativeTimeMs || 0)}</strong></span>
           </div>
         `;
