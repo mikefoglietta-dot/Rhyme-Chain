@@ -1166,7 +1166,13 @@
 
       const isPlayerInGame = Boolean(currentUser && data.players && data.players[currentUser.uid]);
       const myPlayer = isPlayerInGame ? data.players[currentUser.uid] : null;
-      const isHost = currentUser && data.hostId === currentUser.uid;
+      const hostPlayer = data.hostId && data.players ? data.players[data.hostId] : null;
+      const isHost = Boolean(
+        currentUser && (
+          data.hostId === currentUser.uid ||
+          (myPlayer && hostPlayer && myPlayer.username === hostPlayer.username)
+        )
+      );
       const playerUids = data.playerOrder || Object.keys(data.players || {});
       document.getElementById('player-count-pill').textContent = `${playerUids.length} ${playerUids.length === 1 ? 'player' : 'players'}`;
 
@@ -1349,6 +1355,7 @@
         const isCurrentTurn = data.status === 'active' && data.currentTurnUid === p.uid;
         const isWinner = data.status === 'ended' && data.winnerUid === p.uid;
         const isMe = currentUser && p.uid === currentUser.uid;
+        const isPlayerHost = p.uid === data.hostId;
 
         let badgeClass = 'bg-emerald-50 text-emerald-700';
         let badgeLabel = 'Active';
@@ -1381,7 +1388,9 @@
         card.innerHTML = `
           <div class="flex items-center justify-between gap-2 mb-2">
             <p class="font-bold text-slate-900 text-sm truncate">
-              ${p.username} ${isMe ? '<span class="text-xs font-medium text-indigo-600">(you)</span>' : ''}
+              ${p.username}
+              ${isPlayerHost ? '<span class="ml-1 text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">Host</span>' : ''}
+              ${isMe ? '<span class="text-xs font-medium text-indigo-600">(you)</span>' : ''}
             </p>
             <span class="text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${badgeClass}">
               ${badgeLabel}
